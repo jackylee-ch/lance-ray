@@ -10,11 +10,50 @@ from ray.util.multiprocessing import Pool
 from .utils import (
     get_namespace_kwargs,
     get_or_create_namespace,
-    resolve_namespace_table,
     validate_uri_or_namespace,
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _transaction_id(dataset: lance.LanceDataset) -> str:
+    transaction = dataset.read_transaction(dataset.version)
+    if transaction is None or not transaction.uuid:
+        raise ValueError("Cannot verify the managed snapshot for compaction")
+    return transaction.uuid
+
+
+def _reopen_for_commit(
+    dataset: lance.LanceDataset,
+    transaction_id: str,
+    namespace: dict[str, Any],
+    storage_options: Optional[dict[str, str]],
+) -> lance.LanceDataset:
+    from ._managed import guard_publication, storage_route, verify_managed_history
+
+    # Check the planned version. An append can advance the head, and a
+    # recreated table can reuse both the location and version.
+    namespace = guard_publication(namespace, storage_options)
+    verify_managed_history(dataset, namespace)
+    current = lance.dataset(
+        version=dataset.version,
+        storage_options=storage_options,
+        **namespace,
+    )
+    if (
+        not current._namespace_client_managed_versioning
+        or current.uri != dataset.uri
+        or storage_route(current.initial_storage_options)
+        != storage_route(dataset.initial_storage_options)
+        or storage_route(current._storage_options)
+        != storage_route(dataset._storage_options)
+        or current.lance_schema != dataset.lance_schema
+        or [f.metadata for f in current.get_fragments()]
+        != [f.metadata for f in dataset.get_fragments()]
+        or _transaction_id(current) != transaction_id
+    ):
+        raise ValueError("The managed snapshot changed during compaction")
+    return current
 
 
 def _handle_compaction_task(
@@ -23,6 +62,7 @@ def _handle_compaction_task(
     namespace_impl: Optional[str] = None,
     namespace_properties: Optional[dict[str, str]] = None,
     table_id: Optional[list[str]] = None,
+    managed_versioning: bool = False,
 ) -> Callable[[CompactionTask], dict[str, Any]]:
     """
     Create a function to handle compaction task execution for use with Pool.
@@ -45,9 +85,14 @@ def _handle_compaction_task(
                 namespace_impl, namespace_properties, table_id
             )
 
-            # Load dataset
+            if managed_versioning:
+                from ._managed import guard_worker
+
+                namespace_kwargs = guard_worker(namespace_kwargs, storage_options)
             dataset = lance.LanceDataset(
                 dataset_uri,
+                version=task.read_version if managed_versioning else None,
+                namespace_client_managed_versioning=managed_versioning,
                 storage_options=storage_options,
                 **namespace_kwargs,
             )
@@ -120,20 +165,22 @@ def compact_files(
     """
     validate_uri_or_namespace(uri, namespace_impl, table_id)
 
-    # Resolve URI and get storage options from namespace if provided
-    uri, merged_storage_options = resolve_namespace_table(
-        uri, storage_options, namespace_impl, namespace_properties, table_id
+    # The driver and workers must use the same target throughout planning.
+    table_id = table_id.copy() if table_id is not None else None
+    namespace_properties = (
+        namespace_properties.copy() if namespace_properties is not None else None
     )
+    # PyLance installs the namespace credential provider only with an
+    # initial options map, including when credentials are vended on demand.
+    storage_options = dict(storage_options or {})
 
-    namespace_kwargs = get_namespace_kwargs(
-        namespace_impl, namespace_properties, table_id
-    )
-
-    # Load dataset
-    dataset = lance.LanceDataset(
-        uri,
-        storage_options=merged_storage_options,
-        **namespace_kwargs,
+    # A named open retains the namespace commit handler for the final rewrite.
+    namespace = get_namespace_kwargs(namespace_impl, namespace_properties, table_id)
+    dataset = lance.dataset(uri, storage_options=storage_options, **namespace)
+    transaction_id = (
+        _transaction_id(dataset)
+        if dataset._namespace_client_managed_versioning
+        else None
     )
 
     logger.info("Starting distributed compaction")
@@ -157,11 +204,17 @@ def compact_files(
 
     # Create the task handler function
     task_handler = _handle_compaction_task(
-        dataset_uri=uri,
-        storage_options=merged_storage_options,
+        dataset_uri=dataset.uri,
+        storage_options={
+            **(dataset.initial_storage_options or {}),
+            **(dataset._storage_options or {}),
+        }
+        if transaction_id is not None
+        else dataset._storage_options,
         namespace_impl=namespace_impl,
         namespace_properties=namespace_properties,
         table_id=table_id,
+        managed_versioning=dataset._namespace_client_managed_versioning,
     )
 
     # Submit tasks using Pool.map_async
@@ -198,6 +251,10 @@ def compact_files(
     )
 
     # Step 4: Commit the compaction
+    if transaction_id is not None:
+        dataset = _reopen_for_commit(
+            dataset, transaction_id, namespace, storage_options
+        )
     metrics = Compaction.commit(dataset, rewrites, compaction_options)
 
     logger.info(f"Compaction completed successfully. Metrics: {metrics}")
